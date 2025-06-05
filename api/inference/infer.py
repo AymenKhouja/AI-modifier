@@ -1,12 +1,10 @@
-from abc import ABC, abstractmethod
 from ..utils.image_processing import (
     ImageHandler,
     FileImageLoader,
     URLImageLoader,
     ImageResizer,
 )
-from api.inference.mask_creator import MaskCreator, HuggingfaceSegmentationManager
-from transformers import ImageSegmentationPipeline, pipeline
+from api.inference.mask_creator import create_mask
 from PIL import Image
 import numpy as np
 from controlnet_aux import OpenposeDetector
@@ -15,44 +13,31 @@ from controlnet_aux import OpenposeDetector
 openpose = OpenposeDetector.from_pretrained("lllyasviel/ControlNet")
 
 
-class BasicInpaintInfer(ABC):
+class ImageInferenceProcessor:
+    """
+    A unified class for image inpainting and outpainting operations.
+    Simplifies the image loading, mask creation, and inference processes.
+    """
     def __init__(
         self,
         segmentation_model=None,
-        not_included=None,
-        relevant_labels=None,
         pipe=None,
     ):
-        default_segmentation_model = segmentation_model
-        segmentation_manager = self._set_segmentation_manager(
-            default_segmentation_model
-        )
-        self.mask_creator = MaskCreator(
-            segmentation_manager=segmentation_manager,
-            not_included=not_included,
-            relevant_labels=relevant_labels,
-        )
-
+        """Initialize the processor with segmentation model and diffusion pipeline."""
+        # Store diffusion pipeline
         self.pipe = pipe
-        # Initialize attributes to track image handling
+        self.segmentation_model = segmentation_model
+        # Initialize image tracking variables
         self.image_handler = None
         self.current_source_type = None
+        self.current_image = None
+        self.image_width = None
+        self.image_height = None
         self.mask_data = None
+        self.mask_offset = (0, 0)  # Default mask offset
 
-    def _set_segmentation_manager(self, segmentation_model):
-        """Automatically sets the segmentation manager based on the provided model."""
-        if isinstance(segmentation_model, str):
-            # Assume it's a Huggingface model string path
-            return HuggingfaceSegmentationManager(
-                pipeline("image-segmentation", segmentation_model)
-            )
-        elif isinstance(segmentation_model, ImageSegmentationPipeline):
-            return HuggingfaceSegmentationManager(segmentation_model)
-        else:
-            return HuggingfaceSegmentationManager(segmentation_model)
-
-    def _set_image_handler(self, source_type):
-        """Sets the appropriate ImageHandler based on the source type."""
+    def _setup_image_handler(self, source_type):
+        """Set up the image handler based on source type (file or URL)."""
         if source_type == "url":
             self.image_handler = ImageHandler(
                 loader=URLImageLoader(), resizer=ImageResizer()
@@ -62,133 +47,31 @@ class BasicInpaintInfer(ABC):
                 loader=FileImageLoader(), resizer=ImageResizer()
             )
 
-    @abstractmethod
-    def load_image(self, source, width=None, height=None, source_type="file"):
-        raise NotImplementedError
-
-    def prepare_mask(self, dilation=10, invert_mask=False, visualize=True):
-        """Creates a mask for the current image, with an option to invert it."""
-        # Generate the initial mask
-        self.mask_data = self.mask_creator.create_mask(
-            self.current_image, dilation=dilation, visualize=visualize
-        )
-
-        # Invert the mask if specified
-        if invert_mask:
-            self.mask_data.mask_image = Image.fromarray(
-                255 - np.array(self.mask_data.mask_image)
-            )
-
-    @abstractmethod
-    def __call__(
-        self,
-        prompt,
-        negative_prompt,
-        image=None,
-        mask_image=None,
-        num_inference_steps=30,
-        height=None,
-        width=None,
-        pipe=None,
-        **kwargs
-    ):
-        raise NotImplementedError
-
-
-class SimpleInpaintInfer(BasicInpaintInfer):
-    def __init__(
-        self,
-        segmentation_model=None,
-        not_included=None,
-        relevant_labels=None,
-        pipe=None,
-    ):
-        super().__init__(
-            segmentation_model=segmentation_model,
-            not_included=not_included,
-            relevant_labels=relevant_labels,
-            pipe=pipe,
-        )
-
-    def load_image(self, source, width=None, height=None, source_type="file"):
-        """Loads and resizes an image based on the provided source type."""
-        # Change image handler only if source_type has changed
-        if self.current_source_type != source_type:
-            self._set_image_handler(source_type)
-            self.current_source_type = source_type
-
-        # Load and resize the base image
-        (
-            self.current_image,
-            self.image_height,
-            self.image_width,
-        ) = self.image_handler.load_resize_image(source, width, height)
-
-    def __call__(
-        self,
-        prompt,
-        negative_prompt,
-        image=None,
-        mask_image=None,
-        num_inference_steps=30,
-        height=None,
-        width=None,
-        pipe=None,
-        **kwargs
-    ):
-        if self.mask_data is None and mask_image is None:
-            self.prepare_mask()
-
-        pipe = pipe if pipe is not None else self.pipe
-        init_image = image if image is not None else self.current_image
-        mask = mask_image if mask_image is not None else self.mask_data.mask_image
-        image_height = height if height is not None else self.image_height
-        image_width = width if width is not None else self.image_width
-
-        # Generate the inpainted image using the pipe
-        image = pipe(
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            num_inference_steps=num_inference_steps,
-            image=init_image,
-            mask_image=mask,
-            height=image_height,
-            width=image_width,
-            **kwargs
-        ).images[0]
-
-        return image
-
-
-class OutpaintInpaintInfer(SimpleInpaintInfer):
-    def __init__(
-        self,
-        segmentation_model=None,
-        not_included=None,
-        relevant_labels=None,
-        pipe=None,
-    ):
-        super().__init__(
-            segmentation_model=segmentation_model,
-            not_included=not_included,
-            relevant_labels=relevant_labels,
-            pipe=pipe,
-        )
-
     def load_image(
         self,
         source,
         width=None,
         height=None,
         source_type="file",
+        outpaint=False,
         outpaint_dimensions=None,
-        position="left",
+        outpaint_position="center"
     ):
-        """Loads and resizes an image based on the provided source type, 
-        with optional outpainting."""
-        # Change image handler only if source_type has changed
+        """
+        Load and optionally resize/outpaint an image.
+        
+        Args:
+            source: Path to image file or URL
+            width: Target width for resizing
+            height: Target height for resizing
+            source_type: "file" or "url"
+            outpaint: Whether to perform outpainting
+            outpaint_dimensions: Tuple of (width, height) for outpainting canvas
+            outpaint_position: Position of original image on canvas ("left", "right", "center")
+        """
+        # Set up image handler if needed
         if self.current_source_type != source_type:
-            self._set_image_handler(source_type)
+            self._setup_image_handler(source_type)
             self.current_source_type = source_type
 
         # Load and resize the base image
@@ -198,40 +81,153 @@ class OutpaintInpaintInfer(SimpleInpaintInfer):
             self.image_width,
         ) = self.image_handler.load_resize_image(source, width, height)
 
-        # Apply outpainting if specified
-        if outpaint_dimensions:
-            self.current_image = self._outpaint_image(
-                self.current_image, outpaint_dimensions, position
-            )
-            self.image_width, self.image_height = self.current_image.size
+        # Apply outpainting if requested
+        if outpaint and outpaint_dimensions:
+            self._apply_outpainting(outpaint_dimensions, outpaint_position)
+            
+        return self.current_image
 
-    def _outpaint_image(self, image, outpaint_dimensions, position):
-        """Expands the image canvas and aligns the original image, 
-        filling surrounding areas with white."""
+    def _apply_outpainting(self, outpaint_dimensions, position="center"):
+        """
+        Expand the image canvas for outpainting.
+        
+        Args:
+            outpaint_dimensions: Tuple of (width, height) for canvas
+            position: Position of original image ("left", "right", "center")
+        """
+        if not self.current_image:
+            raise ValueError("No image loaded. Call load_image first.")
+            
         target_width, target_height = outpaint_dimensions
 
-        # Ensure target dimensions are at least as equal as the original
-        target_width = image.width if target_width < image.width else target_width
-        target_height = image.height if target_height < image.height else target_height
+        # Ensure dimensions are at least as large as the original
+        target_width = max(target_width, self.image_width)
+        target_height = max(target_height, self.image_height)
 
-        # Create a new image with the desired dimensions, filled with white
+        # Create a new white canvas
         new_image = Image.new("RGB", (target_width, target_height), (255, 255, 255))
 
-        # Determine the offsets
-        offset_x = (target_width - image.width) // 2
+        # Determine position offsets
         if position == "left":
             offset_x = 0
         elif position == "right":
-            offset_x = target_width
+            offset_x = target_width - self.image_width
+        else:  # center
+            offset_x = (target_width - self.image_width) // 2
 
-        offset_y = (
-            0 if target_height > image.height else (target_height - image.height) // 2
-        )  # Align to top if only height grows
+        # Vertical positioning (center or top)
+        offset_y = (target_height - self.image_height) // 2
 
-        # Paste the original image onto the new canvas
-        new_image.paste(image, (offset_x, offset_y))
+        # Paste the original image onto the canvas
+        new_image.paste(self.current_image, (offset_x, offset_y))
 
-        # Update offsets for mask alignment
+        # Store the current image and update dimensions
+        self.current_image = new_image
+        self.image_width, self.image_height = new_image.size
+        
+        # Store offset for potential mask alignment
         self.mask_offset = (offset_x, offset_y)
-
+        
         return new_image
+
+    def prepare_mask(self, models=None, dilation=10, invert_mask=False, visualize=True, not_included=None):
+        """
+        Create a mask for the current image.
+        
+        Args:
+            dilation: Dilation amount for the mask
+            invert_mask: Whether to invert the mask values
+            visualize: Whether to generate visualization
+            
+        Returns:
+            MaskData object containing mask information
+        """
+        if not self.current_image:
+            raise ValueError("No image loaded. Call load_image first.")
+        models = models or self.segmentation_model
+        not_included = not_included or []
+        # Generate the mask
+        self.mask_image = create_mask(
+            self.current_image, models=models, visualize=visualize, dilation=dilation, not_included=not_included
+        )
+        
+        # Invert the mask if requested
+        if invert_mask:
+            self.mask_image = Image.fromarray(
+                255 - np.array(self.mask_image)
+            )
+            
+        return self.mask_image
+
+    def __call__(
+        self,
+        prompt,
+        negative_prompt="",
+        image=None,
+        mask_image=None,
+        num_inference_steps=30,
+        height=None,
+        width=None,
+        pipe=None,
+        auto_prepare_mask=True,
+        **kwargs
+    ):
+        """
+        Run inference to generate an inpainted or outpainted image.
+        
+        Args:
+            prompt: Text prompt for generation
+            negative_prompt: Negative prompt to avoid
+            image: Optional override for the current image
+            mask_image: Optional override for the mask
+            num_inference_steps: Number of inference steps
+            height: Optional override for height
+            width: Optional override for width
+            pipe: Optional override for the diffusion pipeline
+            auto_prepare_mask: Whether to automatically create a mask if none exists
+            **kwargs: Additional arguments for the pipeline
+            
+        Returns:
+            Generated image
+        """
+        # Create mask if needed and not provided
+        if mask_image is None and self.mask_image is None and auto_prepare_mask:
+            self.prepare_mask()
+
+        # Use provided values or fall back to instance variables
+        pipe = pipe if pipe is not None else self.pipe
+        if pipe is None:
+            raise ValueError("No pipeline provided. Set in constructor or as parameter.")
+            
+        init_image = image if image is not None else self.current_image
+        if init_image is None:
+            raise ValueError("No image provided. Load an image first or provide as parameter.")
+            
+        mask = mask_image if mask_image is not None else (
+            self.mask_image if self.mask_image is not None else None
+        )
+        if mask is None:
+            raise ValueError("No mask provided. Create a mask first or provide as parameter.")
+            
+        # Use provided dimensions or fall back to stored dimensions
+        image_height = height if height is not None else self.image_height
+        image_width = width if width is not None else self.image_width
+
+        # Run the pipeline
+        try:
+            result = pipe(
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                num_inference_steps=num_inference_steps,
+                image=init_image,
+                mask_image=mask,
+                height=image_height,
+                width=image_width,
+                **kwargs
+            ).images[0]
+            
+            return result
+        except Exception as e:
+            print(f"Error during inference: {e}")
+            print(f"Image dimensions: {init_image.size}, Mask dimensions: {mask.size}")
+            raise

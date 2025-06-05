@@ -16,82 +16,58 @@ class MaskMetadata:
     mask_image : np.ndarray
 
 
-class ISegmentationManager(ABC):
-    """Segmentation Manager Interface to enforce decoupling."""
+def segment_image(image: Image.Image, models: list[ImageSegmentationPipeline] | None):
+    """Segment the image using the given models."""
+    if isinstance(models, ImageSegmentationPipeline):
+        models = [models]
+    if models is None:
+        raise ValueError("No segmentation models provided.")
     
-    @abstractmethod
-    def segment(self, image):
-        raise NotImplementedError
-
-class HuggingfaceSegmentationManager(ISegmentationManager):
-    """Handles loading and applying Huggingface segmentation models."""
-    
-    def __init__(self, models: Union[List[ImageSegmentationPipeline], ImageSegmentationPipeline] = None):
-        self.segmenters = self._load_segmenters(models)
-
-    def _load_segmenters(self, models: Union[List[ImageSegmentationPipeline], ImageSegmentationPipeline]):
-        """Load the segmentation models."""
-        if isinstance(models, ImageSegmentationPipeline):
-            return [models]
-        elif isinstance(models, list) and all(isinstance(model, ImageSegmentationPipeline) for model in models):
-            return models
-        raise ValueError("All models must be instances of transformers ImageSegmentationPipeline.")
-
-    def segment(self, image):
-        """Segment the image using all loaded models."""
-        results = []
-        for segmenter in self.segmenters:
+    results = []
+    for segmenter in models:
+        try:
             results.extend(segmenter(image))
-        return results
-class MaskFilter:
-    """Filters masks based on relevant or non-relevant labels."""
-    
-    def __init__(self, results: List[dict], not_included: Optional[List[str]] = None):
-        self.results = results
-        self.not_included = not_included or []
-        self.labels = [result["label"].lower() for result in self.results]
+        except Exception as e:
+            print(f"Error segmenting image with {segmenter.__class__.__name__}: {e}")
+            continue
+    return results
 
-    def get_relevant_labels(self, relevant_labels: Optional[List[str]] = None):
-        """Filter out non-relevant labels."""
-        if relevant_labels:
-            return relevant_labels
-        return [label for label in self.labels if label not in self.not_included]
 
-    def generate_mask_dict(self, relevant_labels: Optional[List[str]] = None):
-        """Generate a dictionary of label-to-mask."""
-        relevant = self.get_relevant_labels(relevant_labels)
-        return {result["label"].lower(): result["mask"] for result in self.results if result["label"].lower() in relevant}
+def filter_mask(results: list[dict], not_included: list[str]):
+    """Filter the mask based on the given labels."""
+    return {result["label"].lower(): result["mask"] for result in results if result["label"].lower() not in not_included}
 
-class MaskGenerator:
-    """Handles mask creation and manipulation."""
-    
-    def __init__(self, mask_filter: MaskFilter):
-        self.mask_filter = mask_filter
+def compose_mask(mask_dict: dict):
+    """Generate a mask based on the given results."""
+    width, height = next(iter(mask_dict.values())).size[:2]
+    mask_image = np.zeros((height, width), dtype=np.uint8)
+    for label in mask_dict.keys():
+        mask = mask_dict.get(label)
+        mask_image = np.maximum(mask_image, mask)
+    return mask_image
 
-    def _compose_mask(self, mask_data: MaskMetadata) -> MaskMetadata:
-        mask_data.mask_image = np.zeros((mask_data.height, mask_data.width), dtype=np.uint8)
-        print(mask_data.labels)
-        for label in mask_data.labels:
-            mask = mask_data.mask_dict.get(label, np.zeros_like(mask_data.mask_image))
-            mask_data.mask_image = np.maximum(mask_data.mask_image, mask)
-        return mask_data
+def dilate_mask(mask: np.ndarray, edge_width: int):
+    """Dilate mask"""
+    kernel = np.ones((edge_width, edge_width), np.uint8)
+    return cv2.dilate(mask, kernel, iterations=1)
 
+
+def create_mask(image : Image.Image, models: list[ImageSegmentationPipeline] | ImageSegmentationPipeline | None = None, visualize: bool = False, dilation: int = 0, not_included: list[str] = None):
+    """Perform segmentation, mask creation, and visualize the result."""
+    segmentation_results = segment_image(image, models)
+    mask_dict = filter_mask(segmentation_results, not_included)
+    mask_image = compose_mask(mask_dict)
+
+    print("mask shape before dilation: ",mask_image.shape)
+    # Display images
+    if visualize:
+        ImageVisualizer.display_images(image, mask_image)
+
+    # Dilate the mask using the selected strategy
+    if dilation:
+        mask_image = dilate_mask(mask_image, edge_width=dilation)
     
-    def _create_mask_metadata(self, labels): 
-        labels = labels or self.mask_filter.get_relevant_labels()
-        mask_dict = self.mask_filter.generate_mask_dict()
-        width, height = next(iter(mask_dict.values())).size[:2]
-        mask_image = np.zeros((height, width))
-        return MaskMetadata(labels,mask_dict,width,height,mask_image)
-    
-    def create_mask(self, labels: Optional[Union[str, List[str]]] = None):
-        """Create a binary mask based on selected labels."""
-        mask_data = self._create_mask_metadata(labels)
-        return self._compose_mask(mask_data)
-    
-    def dilate_mask(self, mask: np.ndarray, edge_width: int):
-        kernel = np.ones((edge_width, edge_width), np.uint8)
-        return cv2.dilate(mask, kernel, iterations=1)
+    return mask_image
 
 class ImageVisualizer:
     """Handles visualizing the image and mask."""
@@ -118,39 +94,4 @@ class ImageVisualizer:
         composed = Image.alpha_composite(image.convert("RGBA"), alpha_image)
 
         return composed
-
-
-class MaskCreator:
-    """Coordinates segmentation, mask creation, and visualization."""
-    
-    def __init__(self, 
-                 segmentation_manager: ISegmentationManager, 
-                 not_included: Optional[List[str]] = None,
-                 relevant_labels: Optional[List[str]] = None):
-        self.segmenter = segmentation_manager
-        self.not_included = not_included or []
-        self.relevant_labels = relevant_labels or []
-        self.current_mask = None
-
-    def create_mask(self, image : Image.Image, visualize: bool = False, dilation: int = 0):
-        """Perform segmentation, mask creation, and visualize the result."""
-        segmentation_results = self.segmenter.segment(image)
-        mask_filter = MaskFilter(segmentation_results, not_included=self.not_included)
-        mask_generator = MaskGenerator(mask_filter)
-
-        # Generate mask based on relevant labels
-        self.mask_data = mask_generator.create_mask(self.relevant_labels)
-        self.current_mask = self.mask_data.mask_image
-
-        # Display images
-        if visualize:
-            ImageVisualizer.display_images(image, self.current_mask)
-
-        # Dilate the mask using the selected strategy
-        if dilation:
-            self.mask_data.mask_image = mask_generator.dilate_mask(self.current_mask, edge_width=dilation)
-            return self.mask_data
-        
-        return self.mask_data
-
         

@@ -4,7 +4,7 @@ import torch
 import yaml
 from transformers import pipeline
 from diffusers import StableDiffusionInpaintPipeline, ControlNetModel
-from api import SimpleInpaintInfer, OutpaintInpaintInfer
+from api import ImageInferenceProcessor
 
 
 # Load config
@@ -35,9 +35,10 @@ if config["pipeline"]["disable_safety_checker"]:
 # Load configuration values
 lora_scale = config["general"]["lora_scale"]
 negative_prompt = config["general"]["negative_prompt"]
-not_included = config["general"]["not_included"]
 not_included_body = config["general"]["not_included_body"]
 not_included_face = config["general"]["not_included_face"]
+
+not_included = not_included_body + not_included_face
 
 # Image folder setup
 folder_path = os.path.join(os.getcwd(), config["paths"]["input_folder"])
@@ -56,11 +57,11 @@ def process_image(i, file_name, prompt):
         image_path = os.path.join(folder_path, file_name)
 
         # Load image using custom Infer class
-        inference_pipeline = OutpaintInpaintInfer(
-            segmentation_model=segmentation_models, not_included=not_included, pipe=pipe
+        inference_pipeline = ImageInferenceProcessor(
+            segmentation_model=segmentation_models, pipe=pipe
         )
         inference_pipeline.load_image(source=image_path, width=640)
-        inference_pipeline.prepare_mask(dilation=20, visualize=True, invert_mask=False)
+        inference_pipeline.prepare_mask(dilation=20, visualize=True, invert_mask=False, not_included=not_included)
 
         # Generate inpainted image
         image = inference_pipeline(prompt, negative_prompt)

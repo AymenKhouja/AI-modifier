@@ -1,4 +1,4 @@
-from api.inference.infer import SimpleInpaintInfer, OutpaintInpaintInfer
+from api.inference.infer import ImageInferenceProcessor
 from api.inference.control_net_infer import (
     CannyControlNetInfer,
     OpenPoseControlNetInfer,
@@ -6,8 +6,7 @@ from api.inference.control_net_infer import (
 )
 
 __all__ = [
-    "SimpleInpaintInfer",
-    "OutpaintInpaintInfer",
+    "ImageInferenceProcessor",
     "CannyControlNetInfer",
     "OpenPoseControlNetInfer",
     "SegmentControlNetInfer",
