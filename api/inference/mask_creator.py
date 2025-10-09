@@ -64,8 +64,7 @@ def create_mask(image : Image.Image, models: list[ImageSegmentationPipeline] | I
         ImageVisualizer.display_images(image, mask_image)
 
     # Dilate the mask using the selected strategy
-    if dilation:
-        mask_image = dilate_mask(mask_image, edge_width=dilation)
+    
     
     return mask_image
 
