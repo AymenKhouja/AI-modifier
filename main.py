@@ -5,7 +5,7 @@ import yaml
 from transformers import pipeline
 from diffusers import StableDiffusionInpaintPipeline, ControlNetModel
 from api import ImageInferenceProcessor
-
+import polars as pl
 
 # Load config
 with open("api/config.yaml", "r") as config_file:
