@@ -64,13 +64,13 @@ def process_image(i, file_name, prompt):
         inference_pipeline.prepare_mask(dilation=20, visualize=True, invert_mask=False, not_included=not_included)
 
         # Generate inpainted image
-        image = inference_pipeline(prompt, negative_prompt)
+        generated_image = inference_pipeline(prompt, negative_prompt)
 
         # Save the resulting image
         result_path = os.path.join(
             output_dir, f"14th_{i}_{len(prompt)}_image_results.jpg"
         )
-        image.save(result_path)
+        generated_image.save(result_path)
 
         print(f"Image saved: {result_path}")
     except KeyboardInterrupt:
